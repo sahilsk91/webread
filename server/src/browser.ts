@@ -1,0 +1,586 @@
+import { chromium, type Browser, type CDPSession, type Page } from 'playwright-core';
+import { hostOf } from './canonical.js';
+import { isHumanPaced, type Config } from './config.js';
+import { WebreadError, log, sha1 } from './util.js';
+
+export interface TabInfo {
+  index: number;
+  title: string;
+  url: string;
+}
+
+/** Either an existing tab (substring of URL or title, or an index) or a URL to open. */
+export type Target = { tab: string } | { url: string };
+
+export interface ReadOpts {
+  mode?: 'auto' | 'text' | 'css';
+  cssSel?: string;
+}
+
+export interface ScrollOpts {
+  /** 1..30 scroll steps; default 15. */
+  steps?: number;
+  quietMs?: number;
+  maxMs?: number;
+}
+
+export interface ReadResult {
+  url: string;
+  title: string;
+  text: string;
+  blockedRequests: number;
+}
+
+export interface SnapResult extends ReadResult {
+  blocks: string[];
+}
+
+export interface FindResult {
+  url: string;
+  title: string;
+  query: string;
+  hits: string[];
+  blockedRequests: number;
+}
+
+export interface ScrollResult {
+  url: string;
+  title: string;
+  items: string[];
+  steps: number;
+  blockedRequests: number;
+}
+
+interface Intercept {
+  blocked(): number;
+  disable(): Promise<void>;
+}
+
+interface Session {
+  page: Page;
+  blocked(): number;
+  end(): Promise<void>;
+}
+
+const SETTLE_QUIET_MS = 500;
+const SETTLE_MAX_MS = 8000;
+const BLOCK_MIN_CHARS = 20;
+
+/**
+ * Fixed, audited in-page scripts. They are plain sources on purpose: no eval of
+ * page-controlled strings, no network access, no DOM writes — read-only walks.
+ * Each takes exactly one array argument (Playwright serializes the function).
+ */
+function makeScript<T>(src: string): T {
+  return new Function(`return (${src});`)() as T;
+}
+
+/** Wait until the DOM has been quiet for quietMs (or give up after maxMs). */
+export const SETTLE_SCRIPT = makeScript<(args: number[]) => Promise<number>>(String.raw`
+(args) => {
+  const [quietMs, maxMs] = args || [500, 8000];
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    let last = t0;
+    let mo = null;
+    try {
+      mo = new MutationObserver(() => { last = Date.now(); });
+      mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, characterData: true });
+    } catch (e) { /* proceed without the observer */ }
+    const iv = setInterval(() => {
+      const now = Date.now();
+      if (now - last >= quietMs || now - t0 >= maxMs) {
+        clearInterval(iv);
+        if (mo) mo.disconnect();
+        resolve(Math.round(now - t0));
+      }
+    }, 100);
+  });
+}`);
+
+/** Shared DOM helpers for the reading scripts (injected into each script body). */
+const DOM_PRELUDE = String.raw`
+const NOISE_RE = /cookie|consent|gdpr|newsletter|paywall|modal|popup|overlay|interstitial|breadcrumb|sidebar/i;
+const SKIP_TAGS = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','SVG','IFRAME','CANVAS','LINK','META','SOURCE','TRACK','OBJECT','EMBED','AUDIO','VIDEO','MAP','DATALIST','OPTION','SELECT','BUTTON','INPUT','TEXTAREA']);
+const BLOCK_TAGS = new Set(['P','H1','H2','H3','H4','H5','H6','LI','BLOCKQUOTE','PRE','FIGCAPTION','DD','DT','TD','TH','DIV','SECTION','ARTICLE','ASIDE','NAV','HEADER','FOOTER','UL','OL','TABLE','FIGURE','MAIN','DL','ADDRESS']);
+const BLOCK_SEL = 'p,h1,h2,h3,h4,h5,h6,li,blockquote,pre,figcaption,dd,dt,td,[role=article]';
+function visible(el) {
+  if (el.closest('[aria-hidden="true"]')) return false;
+  let cs;
+  try { cs = getComputedStyle(el); } catch (e) { return false; }
+  if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+  const r = el.getBoundingClientRect();
+  if (r.width === 0 || r.height === 0) return false;
+  if (cs.position === 'fixed') return false;
+  if (cs.position === 'absolute') {
+    const vh = window.innerHeight || 900;
+    const vw = window.innerWidth || 1280;
+    if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) return false;
+  }
+  return true;
+}
+function noisy(el) {
+  if (el.id && NOISE_RE.test(el.id)) return true;
+  for (const c of el.classList) if (NOISE_RE.test(c)) return true;
+  return false;
+}
+function isBlockEl(el) {
+  if (BLOCK_TAGS.has(el.tagName)) return true;
+  const d = getComputedStyle(el).display;
+  return d === 'block' || d === 'flex' || d === 'grid' || d === 'list-item' || d === 'table' || d === 'table-row' || d === 'table-cell';
+}
+function walkText(root, out) {
+  let buf = [];
+  const flush = () => {
+    if (!buf.length) return;
+    const t = buf.join(' ').replace(/\s+/g, ' ').trim();
+    buf = [];
+    if (t) out.push(t);
+  };
+  const visit = (node) => {
+    if (node.nodeType === 3) { buf.push(node.nodeValue); return; }
+    if (node.nodeType !== 1) return;
+    const el = node;
+    if (SKIP_TAGS.has(el.tagName) || !visible(el) || noisy(el)) return;
+    const kids = () => {
+      for (const c of el.childNodes) visit(c);
+      if (el.shadowRoot) for (const c of el.shadowRoot.childNodes) visit(c);
+    };
+    if (isBlockEl(el)) { flush(); kids(); flush(); } else { kids(); }
+  };
+  const walkKids = (n) => {
+    for (const c of n.childNodes) visit(c);
+    if (n.nodeType === 1 && n.shadowRoot) for (const c of n.shadowRoot.childNodes) visit(c);
+  };
+  if (root.nodeType === 11) { for (const c of root.childNodes) visit(c); }
+  else walkKids(root);
+  flush();
+}
+function pickRoot(mode, cssSel) {
+  if (mode === 'css') {
+    const el = cssSel ? document.querySelector(cssSel) : null;
+    if (!el) throw new Error('css selector matched nothing: ' + cssSel);
+    return el;
+  }
+  if (mode === 'text') return document.body || document.documentElement;
+  for (const sel of ['main', '[role=main]', 'article', '[itemprop="articleBody"]', '#content', '.content']) {
+    for (const el of document.querySelectorAll(sel)) {
+      if (visible(el) && (el.innerText || '').trim().length > 200) return el;
+    }
+  }
+  let best = document.body || document.documentElement;
+  let bestLen = -1;
+  const pool = [...document.querySelectorAll('main,article,section,div')].slice(0, 400);
+  for (const el of pool) {
+    if (!visible(el)) continue;
+    let t = '';
+    try { t = el.innerText || ''; } catch (e) { t = ''; }
+    if (t.length > bestLen) { bestLen = t.length; best = el; }
+  }
+  return best;
+}`;
+
+/** Read visible text of the chosen root, one line per block boundary. */
+const READ_SCRIPT = makeScript<(args: string[]) => { title: string; text: string; error?: string }>(String.raw`
+(args) => {
+  ${DOM_PRELUDE}
+  const [mode, cssSel] = args || ['auto', ''];
+  let root;
+  try { root = pickRoot(mode, cssSel); }
+  catch (e) { return { title: document.title || '', text: '', error: String((e && e.message) || e) }; }
+  const out = [];
+  walkText(root, out);
+  return { title: document.title || '', text: out.join('\n') };
+}`);
+
+/** Content blocks (innermost matches of BLOCK_SEL), optionally visible-only. */
+export const BLOCKS_SCRIPT = makeScript<(args: unknown[]) => string[]>(String.raw`
+(args) => {
+  ${DOM_PRELUDE}
+  const [visibleOnly, minChars] = args || [true, ${BLOCK_MIN_CHARS}];
+  const roots = [];
+  const stack = [document];
+  while (stack.length) {
+    const r = stack.pop();
+    roots.push(r);
+    for (const el of r.querySelectorAll('*')) if (el.shadowRoot) stack.push(el.shadowRoot);
+  }
+  const seen = new Set();
+  const out = [];
+  for (const r of roots) {
+    for (const el of r.querySelectorAll(BLOCK_SEL)) {
+      if (seen.has(el)) continue;
+      seen.add(el);
+      if (el.querySelector(BLOCK_SEL)) continue;
+      if (visibleOnly && !visible(el)) continue;
+      if (noisy(el)) continue;
+      const sub = [];
+      walkText(el, sub);
+      const t = sub.join(' ').replace(/\s+/g, ' ').trim();
+      if (t.length >= (minChars || ${BLOCK_MIN_CHARS})) out.push(t);
+    }
+  }
+  return out;
+}`);
+
+/** One scroll step: page window if it scrolls, else the largest scrollable element. */
+export const SCROLL_SCRIPT = makeScript<() => string>(String.raw`
+() => {
+  const doc = document.scrollingElement || document.documentElement;
+  if (doc && doc.scrollHeight - doc.clientHeight > 4 && doc.scrollTop < doc.scrollHeight - doc.clientHeight - 4) {
+    window.scrollBy(0, Math.max(400, doc.clientHeight * 0.9));
+    return 'window';
+  }
+  let best = null;
+  let bestDelta = 0;
+  for (const el of document.querySelectorAll('div,ul,ol,section,main,article,table,tbody')) {
+    const dy = el.scrollHeight - el.clientHeight;
+    if (el.clientHeight > 120 && dy > bestDelta) {
+      const ov = getComputedStyle(el).overflowY;
+      if (ov === 'auto' || ov === 'scroll') { bestDelta = dy; best = el; }
+    }
+  }
+  if (best && best.scrollTop < bestDelta - 4) {
+    best.scrollBy(0, Math.max(300, best.clientHeight * 0.9));
+    return 'element';
+  }
+  return 'end';
+}`);
+
+/**
+ * Read-only reader over the user's Chrome via CDP. Hard rules enforced here:
+ * - every op arms raw-CDP Fetch interception first and aborts any non-GET/HEAD
+ *   request the page attempts while we are attached (fail closed);
+ * - no typing, clicking, JS eval of arbitrary strings: only the fixed scripts
+ *   above;
+ * - the connection is disconnected after 60s idle; Chrome itself is never
+ *   killed.
+ */
+export class TabReader {
+  private browser: Browser | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(
+    private cfg: Config,
+    private idleMs = 60_000
+  ) {}
+
+  // ------------------------------------------------------------------ lifecycle
+
+  private armIdle(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      const b = this.browser;
+      this.browser = null;
+      if (b) void b.close().catch(() => {});
+    }, this.idleMs);
+    if (typeof this.idleTimer.unref === 'function') this.idleTimer.unref();
+  }
+
+  private async ensureConnected(): Promise<void> {
+    if (this.browser && this.browser.isConnected()) return;
+    try {
+      this.browser = await chromium.connectOverCDP(this.cfg.cdpUrl, { timeout: 5000 });
+    } catch (e) {
+      log('cdp connect failed:', e instanceof Error ? e.message : e);
+      throw new WebreadError(
+        'chrome_unreachable',
+        `cannot reach Chrome DevTools at ${this.cfg.cdpUrl}`,
+        'run scripts/launch-chrome.sh (starts a dedicated Chrome profile on 127.0.0.1:9222) or point WEBREAD_CDP_URL at a running Chrome'
+      );
+    }
+  }
+
+  /** Disconnect from Chrome. Never terminates the browser itself. */
+  async close(): Promise<void> {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const b = this.browser;
+    this.browser = null;
+    if (b) await b.close().catch(() => {});
+  }
+
+  // ------------------------------------------------------------------ tabs
+
+  private pages(): Page[] {
+    const out: Page[] = [];
+    if (!this.browser) return out;
+    for (const ctx of this.browser.contexts()) for (const p of ctx.pages()) out.push(p);
+    return out;
+  }
+
+  async tabs(): Promise<TabInfo[]> {
+    await this.ensureConnected();
+    const out: TabInfo[] = [];
+    for (const p of this.pages()) {
+      out.push({
+        index: out.length,
+        title: await p.title().catch(() => ''),
+        url: p.url()
+      });
+    }
+    return out;
+  }
+
+  private async resolveTab(tab: string): Promise<Page> {
+    const list = await this.tabs();
+    const hint = 'run the tabs tool to list current tabs';
+    if (/^\d+$/.test(tab.trim())) {
+      const idx = Number(tab.trim());
+      if (idx < 0 || idx >= list.length) {
+        throw new WebreadError('tab_not_found', `no tab at index ${idx} (0..${list.length - 1})`, hint);
+      }
+      return this.pages()[idx];
+    }
+    const q = tab.toLowerCase();
+    const hit =
+      list.find((t) => t.url.toLowerCase().includes(q)) ??
+      list.find((t) => t.title.toLowerCase().includes(q));
+    if (!hit) {
+      throw new WebreadError('tab_not_found', `no open tab matches "${tab}"`, hint);
+    }
+    return this.pages()[hit.index];
+  }
+
+  // ------------------------------------------------------------------ hardening
+
+  /**
+   * Arm raw-CDP Fetch interception on the page: every request the page makes
+   * while we are attached is paused; GET/HEAD continue, anything else is
+   * failed with BlockedByClient. Detached again at the end of the op.
+   */
+  private async harden(page: Page): Promise<Intercept> {
+    let cdp: CDPSession;
+    try {
+      cdp = await page.context().newCDPSession(page);
+    } catch (e) {
+      throw new WebreadError(
+        'interception_unavailable',
+        `could not open a CDP session on this tab: ${e instanceof Error ? e.message : e}`
+      );
+    }
+    let blockedCount = 0;
+    let enabled = false;
+    try {
+      await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] });
+      enabled = true;
+    } catch (e) {
+      await cdp.detach().catch(() => {});
+      throw new WebreadError(
+        'interception_unavailable',
+        `could not arm request interception on this tab: ${e instanceof Error ? e.message : e}`,
+        'an unguardable tab is off limits for webread'
+      );
+    }
+    const onPaused = (params: { requestId: string; request: { method: string; url: string } }) => {
+      const method = (params.request?.method ?? 'GET').toUpperCase();
+      if (method === 'GET' || method === 'HEAD') {
+        void cdp.send('Fetch.continueRequest', { requestId: params.requestId }).catch(() => {});
+      } else {
+        blockedCount += 1;
+        log('aborted non-read request', method, params.request?.url ?? '');
+        void cdp
+          .send('Fetch.failRequest', { requestId: params.requestId, errorReason: 'BlockedByClient' })
+          .catch(() => {});
+      }
+    };
+    cdp.on('Fetch.requestPaused', onPaused);
+    return {
+      blocked: () => blockedCount,
+      disable: async () => {
+        try {
+          if (enabled) await cdp.send('Fetch.disable', {});
+        } catch {
+          /* tab may already be gone */
+        }
+        cdp.off('Fetch.requestPaused', onPaused);
+        await cdp.detach().catch(() => {});
+      }
+    };
+  }
+
+  // ------------------------------------------------------------------ sessions
+
+  private async session(target: Target): Promise<Session> {
+    if ('url' in target) {
+      let u: URL;
+      try {
+        u = new URL(target.url);
+      } catch {
+        throw new WebreadError('invalid_url', `not a URL: ${target.url}`);
+      }
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        throw new WebreadError('invalid_url', `only http(s) URLs can be opened here, not ${u.protocol}`);
+      }
+      if (isHumanPaced(u.host, this.cfg.humanPaced)) {
+        throw new WebreadError(
+          'human_paced_refusal',
+          `webread will not open ${hostOf(target.url)} on its own; it is a logged-in social platform`,
+          'read it from a tab the user already has open (pass tab instead of url)'
+        );
+      }
+      await this.ensureConnected();
+      const ctx = await this.browser!.newContext();
+      const page = await ctx.newPage();
+      await page.bringToFront().catch(() => {});
+      let icpt: Intercept;
+      try {
+        icpt = await this.harden(page);
+      } catch (e) {
+        await ctx.close().catch(() => {});
+        throw e;
+      }
+      try {
+        await page.goto(target.url, { waitUntil: 'load', timeout: 45_000 });
+      } catch (e) {
+        await icpt.disable();
+        await ctx.close().catch(() => {});
+        throw new WebreadError(
+          'page_load_failed',
+          `could not load ${target.url}: ${e instanceof Error ? e.message : e}`,
+          'the site may be down or may block automated browsers; do not retry in a loop'
+        );
+      }
+      return {
+        page,
+        blocked: icpt.blocked,
+        end: async () => {
+          await icpt.disable();
+          await ctx.close().catch(() => {});
+        }
+      };
+    }
+    await this.ensureConnected();
+    const page = await this.resolveTab(target.tab);
+    // Background tabs get their rendering updates (and thus scroll events)
+    // throttled by Chrome; activate the tab so reads see current DOM.
+    await page.bringToFront().catch(() => {});
+    const icpt = await this.harden(page);
+    return {
+      page,
+      blocked: icpt.blocked,
+      end: async () => {
+        await icpt.disable();
+      }
+    };
+  }
+
+  private async run<T>(target: Target, fn: (s: Session) => Promise<T>): Promise<T> {
+    // Idle means "no op in progress": cancel the pending timer for the
+    // duration of the op and re-arm it when the op completes.
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const s = await this.session(target);
+    try {
+      return await fn(s);
+    } finally {
+      await s.end();
+      this.armIdle();
+    }
+  }
+
+  // ------------------------------------------------------------------ ops
+
+  async read(target: Target, opts: ReadOpts = {}): Promise<ReadResult> {
+    const mode = opts.mode ?? 'auto';
+    if (mode === 'css' && !opts.cssSel) {
+      throw new WebreadError('bad_request', 'mode "css" requires cssSel');
+    }
+    return this.run(target, async (s) => {
+      await s.page.evaluate(SETTLE_SCRIPT, [SETTLE_QUIET_MS, SETTLE_MAX_MS]);
+      const r = await s.page.evaluate(READ_SCRIPT, [mode, opts.cssSel ?? '']);
+      if (r.error) {
+        throw new WebreadError('css_selector_no_match', r.error, 'check the selector; run snap to inspect the page structure');
+      }
+      return { url: s.page.url(), title: r.title, text: r.text, blockedRequests: s.blocked() };
+    });
+  }
+
+  async snap(target: Target): Promise<SnapResult> {
+    return this.run(target, async (s) => {
+      await s.page.evaluate(SETTLE_SCRIPT, [SETTLE_QUIET_MS, SETTLE_MAX_MS]);
+      const [r, blocks] = await Promise.all([
+        s.page.evaluate(READ_SCRIPT, ['text', '']),
+        s.page.evaluate(BLOCKS_SCRIPT, [true, BLOCK_MIN_CHARS])
+      ]);
+      return { url: s.page.url(), title: r.title, text: r.text, blocks, blockedRequests: s.blocked() };
+    });
+  }
+
+  async find(target: Target, query: string, opts: { limit?: number } = {}): Promise<FindResult> {
+    if (!query.trim()) throw new WebreadError('bad_request', 'find needs a non-empty query');
+    const limit = Math.max(1, opts.limit ?? 20);
+    return this.run(target, async (s) => {
+      await s.page.evaluate(SETTLE_SCRIPT, [SETTLE_QUIET_MS, SETTLE_MAX_MS]);
+      const [r, blocks] = await Promise.all([
+        s.page.evaluate(READ_SCRIPT, ['text', '']),
+        s.page.evaluate(BLOCKS_SCRIPT, [true, BLOCK_MIN_CHARS])
+      ]);
+      const q = query.toLowerCase();
+      const seen = new Set<string>();
+      const hits: string[] = [];
+      for (const line of [...r.text.split('\n'), ...blocks]) {
+        const t = line.trim();
+        if (!t || !t.toLowerCase().includes(q)) continue;
+        const key = sha1(t);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        hits.push(t);
+        if (hits.length >= limit) break;
+      }
+      return { url: s.page.url(), title: r.title, query, hits, blockedRequests: s.blocked() };
+    });
+  }
+
+  /**
+   * Walk a virtualized feed: capture visible blocks, scroll the page window or
+   * the largest scrollable element, settle, repeat. Blocks are deduped by
+   * content hash; stops after two captures with nothing new or step cap.
+   */
+  async scrollread(target: Target, opts: ScrollOpts = {}): Promise<ScrollResult> {
+    const maxSteps = Math.min(30, Math.max(1, opts.steps ?? 15));
+    const quietMs = opts.quietMs ?? SETTLE_QUIET_MS;
+    const maxMs = opts.maxMs ?? SETTLE_MAX_MS;
+    return this.run(target, async (s) => {
+      await s.page.evaluate(SETTLE_SCRIPT, [quietMs, maxMs]);
+      const seen = new Set<string>();
+      const items: string[] = [];
+      let noNew = 0;
+      let steps = 0;
+      for (;;) {
+        const blocks = await s.page.evaluate(BLOCKS_SCRIPT, [true, BLOCK_MIN_CHARS]);
+        let added = 0;
+        for (const b of blocks) {
+          const key = sha1(b);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          items.push(b);
+          added += 1;
+        }
+        steps += 1;
+        log('scrollread step', steps, 'added', added, 'total', items.length);
+        if (added === 0) {
+          noNew += 1;
+          if (noNew >= 2) break;
+        } else {
+          noNew = 0;
+        }
+        if (steps >= maxSteps) break;
+        const how = await s.page.evaluate(SCROLL_SCRIPT, []);
+        if (how === 'end') break;
+        await s.page.evaluate(SETTLE_SCRIPT, [quietMs, maxMs]);
+      }
+      return {
+        url: s.page.url(),
+        title: await s.page.title(),
+        items,
+        steps,
+        blockedRequests: s.blocked()
+      };
+    });
+  }
+}

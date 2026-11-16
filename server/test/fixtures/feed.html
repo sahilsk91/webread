@@ -14,13 +14,14 @@
       const first = Math.max(0, Math.floor(list.scrollTop / ITEM) - 1);
       const last = Math.min(N - 1, first + 10);
       for (let i = first; i <= last; i++) {
-        const d = document.createElement('div');
+        const d = document.createElement('li');
         d.className = 'item';
         d.style.position = 'absolute';
         d.style.top = i * ITEM + 'px';
         d.style.height = ITEM + 'px';
         d.style.fontSize = '20px';
-        d.textContent = 'FEED-ITEM-' + i;
+        d.style.listStyle = 'none';
+        d.textContent = 'FEED-ITEM-' + i + ' — virtualized row ' + i + ' with enough padding text to qualify as a content block.';
         list.appendChild(d);
       }
     }

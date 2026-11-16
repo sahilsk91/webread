@@ -35,6 +35,15 @@ export const DEFAULT_HUMAN_PACED = [
   'tiktok.com'
 ];
 
+/** Suffix match: www.instagram.com matches 'instagram.com'. */
+export function isHumanPaced(host: string, suffixes: string[]): boolean {
+  const h = host.toLowerCase();
+  return suffixes.some((s) => {
+    const t = s.toLowerCase();
+    return h === t || h.endsWith('.' + t);
+  });
+}
+
 function intOr(v: string | undefined, d: number): number {
   const n = Number(v);
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : d;
