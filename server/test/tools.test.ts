@@ -116,6 +116,21 @@ describe('tools: read (url tier)', () => {
     expect(JSON.parse(text0(neither)).code).toBe('bad_request');
   });
 
+  it('refuses human-paced domains before any network on the read url path', async () => {
+    const deps = makeDeps(loadConfig({} as NodeJS.ProcessEnv));
+    let hit = false;
+    deps.http.fetchImpl = async () => {
+      hit = true;
+      return new Response('should not be reached', { status: 200 });
+    };
+    const h = registerTools(new McpServer({ name: 't', version: '0' }), deps)['read']!;
+    for (const u of ['https://x.com/elonmusk', 'https://www.instagram.com/p/xyz/']) {
+      const r = await h({ url: u });
+      expect(JSON.parse(text0(r)).code, u).toBe('human_paced_refusal');
+    }
+    expect(hit).toBe(false);
+  });
+
   it('tab path surfaces chrome_unreachable from the tab reader', async () => {
     const deps = deadTabsDeps();
     const h = registerTools(new McpServer({ name: 't', version: '0' }), deps)['read']!;

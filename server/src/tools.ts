@@ -110,6 +110,15 @@ function ints(args: { max_chars?: number; offset?: number }): { maxChars: number
 // ---------------------------------------------------------------------------
 
 export async function readUrlBody(deps: Deps, url: string): Promise<string> {
+  // Defense in depth: the fetch tool and tab sessions check this too, but the
+  // read tool's URL path must never autonomously touch logged-in platforms.
+  if (isHumanPaced(hostOf(url), deps.cfg.humanPaced)) {
+    throw new WebreadError(
+      'human_paced_refusal',
+      `webread will not read ${hostOf(url)} autonomously; it is a logged-in social platform`,
+      'read it from a tab the user already has open (pass tab instead of url)'
+    );
+  }
   const r = await httpGet(deps.http, url);
   if (r.status !== 200) {
     throw new WebreadError(
