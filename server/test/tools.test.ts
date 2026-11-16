@@ -171,13 +171,36 @@ describe('tools: tabs/snap/scrollread/find via dead CDP surface typed errors', (
 });
 
 describe('tools: search / yt / status', () => {
-  it('search and yt report not_configured without adapters', async () => {
+  it('search defaults to the built-in hn provider; unknown provider is typed', async () => {
     const deps = makeDeps(loadConfig({} as NodeJS.ProcessEnv));
+    deps.http.fetchImpl = async () =>
+      new Response(JSON.stringify({ hits: [{ title: 'HN Hit', url: 'https://x.test/a', points: 3, num_comments: 2, objectID: '9' }] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
     const hs = registerTools(new McpServer({ name: 't', version: '0' }), deps);
     const s = await hs['search']!({ query: 'hello' });
-    expect(JSON.parse(text0(s)).code).toBe('not_configured');
-    const y = await hs['yt']!({ url: 'https://youtube.com/watch?v=abc' });
+    expect(text0(s)).toContain('HN Hit');
+    const unknown = await hs['search']!({ query: 'hello', provider: 'nope' });
+    expect(JSON.parse(text0(unknown)).code).toBe('not_configured');
+  });
+
+  it('yt reports not_configured when no yt-dlp binary is found', async () => {
+    const deps = makeDeps(loadConfig({ WEBREAD_YTDLP: '/no/such/yt-dlp' } as NodeJS.ProcessEnv));
+    expect(deps.yt).toBeUndefined();
+    const hs = registerTools(new McpServer({ name: 't', version: '0' }), deps);
+    const y = await hs['yt']!({ url: 'https://youtube.com/watch?v=dQw4w9WgXcQ' });
     expect(JSON.parse(text0(y)).code).toBe('not_configured');
+  });
+
+  it('yt rejects non-video URLs before touching yt-dlp', async () => {
+    const deps = makeDeps(loadConfig({} as NodeJS.ProcessEnv));
+    // buildDeps finds a real yt-dlp on this machine (PATH / ~/.local/bin); if
+    // none exists skip this assertion rather than failing.
+    if (!deps.yt) return;
+    const hs = registerTools(new McpServer({ name: 't', version: '0' }), deps);
+    const y = await hs['yt']!({ url: 'https://example.com/watch?v=abc' });
+    expect(JSON.parse(text0(y)).code).toBe('bad_request');
   });
 
   it('status shows budget, cache and configured providers', async () => {

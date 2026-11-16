@@ -23,6 +23,8 @@ export interface Config {
   redditUserAgent: string;
   ytApiKey?: string;
   redditUnauth: boolean;
+  /** Explicit path to the yt-dlp binary (MCP processes often have a minimal PATH). */
+  ytdlpPath?: string;
 }
 
 /** Logged-in social platforms: tab reader only, never autonomous fetch. */
@@ -89,6 +91,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     redditClientSecret: env.REDDIT_CLIENT_SECRET || undefined,
     redditUserAgent: env.REDDIT_USER_AGENT || `webread:0.1 (contact: ${contact})`,
     ytApiKey: env.YT_API_KEY || undefined,
-    redditUnauth: env.WEBREAD_REDDIT_UNAUTH === '1'
+    redditUnauth: env.WEBREAD_REDDIT_UNAUTH === '1',
+    ytdlpPath: env.WEBREAD_YTDLP || undefined
   };
 }

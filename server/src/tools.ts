@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { CallToolResult, McpServer } from '@modelcontextprotocol/server';
+import { buildProviders, buildYt } from './adapters/index.js';
 import { Cache } from './cache.js';
 import { TabReader, type Target } from './browser.js';
 import { hostOf } from './canonical.js';
@@ -18,7 +19,7 @@ export interface SearchProvider {
 }
 
 export interface YtAdapter {
-  run(deps: Deps, url: string, maxChars: number, offset: number): Promise<string>;
+  run(deps: Deps, url: string, comments?: number): Promise<string>;
 }
 
 export interface Deps {
@@ -40,7 +41,8 @@ export function buildDeps(cfg: Config): Deps {
     cache,
     tabs: new TabReader(cfg),
     http: { limiter, cache, userAgent: cfg.userAgent },
-    providers: {}
+    providers: buildProviders(),
+    yt: buildYt(cfg)
   };
 }
 
@@ -373,20 +375,20 @@ export function registerTools(server: McpServer, deps: Deps): Record<string, Too
     {
       title: 'YouTube transcript',
       description:
-        'Transcript (and metadata) of a YouTube video via yt-dlp; comments via the YouTube Data API when YT_API_KEY is set. Pass a video URL or id.',
-      inputSchema: z.object({ url: z.string().min(1), ...chunkShape })
+        'Transcript (and metadata) of a YouTube video via yt-dlp; top comments via the YouTube Data API when YT_API_KEY is set (comments: N). Pass a video URL or id.',
+      inputSchema: z.object({ url: z.string().min(1), comments: z.number().int().min(1).max(50).optional(), ...chunkShape })
     },
-    async (args: { url: string; max_chars?: number; offset?: number }) => {
+    async (args: { url: string; comments?: number; max_chars?: number; offset?: number }) => {
       try {
         const { maxChars, offset } = ints(args);
         if (!deps.yt) {
           throw new WebreadError(
             'not_configured',
             'the yt adapter is not available',
-            'install yt-dlp (e.g. pip install yt-dlp) and make sure it is on PATH'
+            'install yt-dlp (e.g. pip install yt-dlp) and make sure it is on PATH, or set WEBREAD_YTDLP to its path'
           );
         }
-        const body = await deps.yt.run(deps, args.url, maxChars, offset);
+        const body = await deps.yt.run(deps, args.url, args.comments);
         return out.web(args.url, body, { maxChars, offset });
       } catch (e) {
         return fail(e);
