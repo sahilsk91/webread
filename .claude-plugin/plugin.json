@@ -1,0 +1,9 @@
+{
+  "name": "webread",
+  "displayName": "Webread",
+  "version": "0.1.0",
+  "description": "Read-only web reader: read your real Chrome tabs, fetch public pages politely, YouTube transcripts, web search. No clicking, no stealth, no credential access.",
+  "author": { "name": "sahil", "email": "sahilshaikhfedev@gmail.com" },
+  "license": "MIT",
+  "keywords": ["web", "read", "browser", "search", "youtube"]
+}
