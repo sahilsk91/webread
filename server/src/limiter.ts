@@ -61,6 +61,8 @@ export function backoffMs(attempt: number, baseMs = 500, capMs = 8000): number {
 /**
  * Per-domain politeness: token bucket + concurrency cap + Retry-After /
  * X-Ratelimit slowdowns + circuit breaker + session budget + singleflight.
+ * Optional pacing jitter: when set, paced token waits get an extra random
+ * draw (capped) so concurrent agents never form a synchronized metronome.
  */
 export class Limiter {
   private domains = new Map<string, DomainState>();
@@ -70,7 +72,8 @@ export class Limiter {
   constructor(
     private clock: Clock = realClock,
     private budgetLimit = 60,
-    private policyFor: (domain: string) => DomainPolicy = () => ({ rps: 1, concurrency: 1 })
+    private policyFor: (domain: string) => DomainPolicy = () => ({ rps: 1, concurrency: 1 }),
+    private jitterFor?: (domain: string) => number
   ) {}
 
   private st(domain: string): DomainState {
@@ -119,7 +122,8 @@ export class Limiter {
       this.refill(domain, s);
       const t = this.clock.now();
       if (s.tokens < 1) {
-        await this.clock.sleep(((1 - s.tokens) / p.rps) * 1000);
+        const j = this.jitterFor ? this.jitterFor(domain) : 0;
+        await this.clock.sleep(((1 - s.tokens) / p.rps) * 1000 + j);
         continue;
       }
       if (t < s.slowUntil) {

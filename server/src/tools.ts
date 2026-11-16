@@ -36,7 +36,14 @@ export interface Deps {
 }
 
 export function buildDeps(cfg: Config): Deps {
-  const limiter = new Limiter(undefined, cfg.budget, (domain) => cfg.domainPolicies[domain] ?? { rps: 1, concurrency: 1 });
+  const limiter = new Limiter(
+    undefined,
+    cfg.budget,
+    (domain) => cfg.domainPolicies[domain] ?? { rps: 1, concurrency: 1 },
+    // Randomized pacing: polite crawlers jitter their delays so concurrent
+    // readers never synchronize into a bot-pattern metronome.
+    cfg.jitterMs > 0 ? () => Math.random() * cfg.jitterMs : undefined
+  );
   const cache = new Cache(cfg.dbPath);
   const http: HttpDeps = { limiter, cache, userAgent: cfg.userAgent };
   return {
@@ -184,6 +191,25 @@ export function registerTools(server: McpServer, deps: Deps): Record<string, Too
     handlers[name] = handler;
     server.registerTool(name, { ...cfg, annotations: { readOnlyHint: true } }, handler);
   };
+
+  reg(
+    'open',
+    {
+      title: 'Open a page in sandbox Chrome',
+      description:
+        "Launch the dedicated sandbox Chrome profile (~/.claude-browser, port 9222) if it isn't already running, open `url` in a new tab, and return its index/title/url. Use this for login-walled sites (X/Twitter, Instagram, Reddit, etc.): open the page, have the user log in in that Chrome window, then read/snap/scrollread the tab. Does not fetch the page itself and never automates login.",
+      inputSchema: z.object({ url: z.string() })
+    },
+    async (args: { url: string }) => {
+      try {
+        const r = await deps.tabs.open(args.url);
+        const body = `opened tab ${r.index}: ${r.title || '(untitled)'}\nurl: ${r.url}\nchrome launched: ${r.launched}\n\nLog in in the sandbox Chrome window if needed, then read it with: read { tab: "${r.index}" }`;
+        return out.web(args.url, body);
+      } catch (e) {
+        return fail(e);
+      }
+    }
+  );
 
   reg(
     'tabs',

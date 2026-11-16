@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 
 const ENTRY = path.resolve(import.meta.dirname, '../dist/index.js');
 
-const ALL_TOOLS = ['tabs', 'read', 'snap', 'scrollread', 'find', 'fetch', 'search', 'yt', 'status'];
+const ALL_TOOLS = ['open', 'tabs', 'read', 'snap', 'scrollread', 'find', 'fetch', 'search', 'yt', 'status'];
 
 /** Send JSON-RPC lines to the compiled stdio entry, collect replies, kill it. */
 function smoke(msgs: string[]): Promise<{ replies: Map<number | string, any>; stderr: string }> {

@@ -41,6 +41,7 @@ cd webread && npm install && npm run build
 
 # 2. Start the dedicated Chrome profile for tab reading (optional but recommended)
 scripts/launch-chrome.sh          # 127.0.0.1:9222, profile ~/.claude-browser
+                                  # or just call the `open` tool — it auto-launches Chrome
 
 # 3. Install the plugin into Claude Code
 claude plugin validate            # sanity-check the layout
@@ -55,6 +56,7 @@ tab reading, YouTube transcripts via yt-dlp).
 
 | Tool | What it does |
 | --- | --- |
+| `open` | Launch sandbox Chrome if needed, open a URL in a new tab, return its index — for login-walled sites (X/Twitter, Instagram, Reddit, …); you log in yourself |
 | `tabs` | List open tabs (index, title, url) |
 | `read` | A url over HTTP (robots.txt, pacing, cache, article extraction) or a tab verbatim; `mode auto/text/css` + `css_sel` are tab-only extras |
 | `snap` | Visible text + content blocks incl. open shadow DOM; for structure/selectors |
@@ -79,6 +81,7 @@ outbound requests per session). Errors are typed:
 | --- | --- | --- |
 | `WEBREAD_CDP_URL` | Chrome DevTools endpoint | `http://127.0.0.1:9222` |
 | `WEBREAD_BUDGET` | Outbound requests per session | `60` |
+| `WEBREAD_JITTER_MS` | Max random ms added to paced waits (0 disables; prevents metronome pacing in swarms) | `400` |
 | `WEBREAD_CONTACT` | Contact email baked into the UA | `you@example.com` |
 | `WEBREAD_DB` | Cache database path | `~/.cache/webread/cache.db` |
 | `WEBREAD_CONFIG` | Optional JSON config (extra `humanPaced` domains, per-domain `{rps, concurrency}` policies) | — |
@@ -96,11 +99,13 @@ outbound requests per session). Errors are typed:
 ## Politeness internals
 
 Per-host token bucket (1 req/s, concurrency 1 — override per domain via
-`WEBREAD_CONFIG`), Retry-After / X-Ratelimit-aware slowdowns, exponential
-backoff with full jitter (max 3 retries), a circuit breaker that opens for
-5-15 minutes after 5 consecutive failures or a single soft block, singleflight
-dedupe of concurrent identical fetches, a session budget, robots.txt checks
-(for the fetch/read tiers) with crawl-delay support, and a SQLite cache with
+`WEBREAD_CONFIG`) with randomized pacing jitter (up to `WEBREAD_JITTER_MS`,
+default 400ms) so concurrent readers don’t synchronize into a metronome,
+Retry-After / X-Ratelimit-aware slowdowns, exponential backoff with full
+jitter (max 3 retries), a circuit breaker that opens for 5-15 minutes after
+5 consecutive failures or a single soft block, singleflight dedupe of
+concurrent identical fetches, a session budget, robots.txt checks (for the
+fetch/read tiers) with crawl-delay support, and a SQLite cache with
 stale-while-revalidate + ETag revalidation + brief negative caching.
 
 ## Reddit OAuth note

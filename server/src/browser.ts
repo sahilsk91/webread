@@ -1,6 +1,11 @@
-import { chromium, type Browser, type CDPSession, type Page } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from 'playwright-core';
+import { spawn } from 'node:child_process';
+import { accessSync, constants, mkdirSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { hostOf } from './canonical.js';
 import { isHumanPaced, type Config } from './config.js';
+import { assertSafeTarget } from './security.js';
 import { WebreadError, log, sha1 } from './util.js';
 
 export interface TabInfo {
@@ -300,6 +305,104 @@ export class TabReader {
     const b = this.browser;
     this.browser = null;
     if (b) await b.close().catch(() => {});
+  }
+
+  // ------------------------------------------------------------------ launch / open
+
+  private resolveChromeExe(): string | null {
+    const candidates = [
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/google-chrome',
+      '/usr/bin/chromium-browser',
+      '/usr/bin/chromium'
+    ];
+    if (this.cfg.chromePath) {
+      try {
+        accessSync(this.cfg.chromePath, constants.X_OK);
+        return this.cfg.chromePath;
+      } catch {
+        return null;
+      }
+    }
+    for (const c of candidates) {
+      try {
+        accessSync(c, constants.X_OK);
+        return c;
+      } catch {
+        /* try next */
+      }
+    }
+    return null;
+  }
+
+  private async launchChrome(): Promise<void> {
+    const exe = this.resolveChromeExe();
+    if (!exe) {
+      throw new WebreadError(
+        'chrome_unavailable',
+        'no Chrome/Chromium found to launch',
+        'install Chrome/Chromium or set WEBREAD_CHROME to its path'
+      );
+    }
+    const cdp = new URL(this.cfg.cdpUrl);
+    if (cdp.hostname !== '127.0.0.1' && cdp.hostname !== 'localhost') {
+      throw new WebreadError(
+        'chrome_unreachable',
+        `cannot auto-launch Chrome for remote endpoint ${this.cfg.cdpUrl}`,
+        'run Chrome there manually with remote debugging enabled, or point WEBREAD_CDP_URL at 127.0.0.1'
+      );
+    }
+    const port = cdp.port || '9222';
+    const profile = process.env.WEBREAD_BROWSER_PROFILE || path.join(os.homedir(), '.claude-browser');
+    mkdirSync(profile, { recursive: true });
+    const child = spawn(
+      exe,
+      [
+        '--remote-debugging-address=127.0.0.1',
+        `--remote-debugging-port=${port}`,
+        `--user-data-dir=${profile}`,
+        '--no-first-run',
+        '--no-default-browser-check'
+      ],
+      { detached: true, stdio: 'ignore' }
+    );
+    child.unref();
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/json/version`);
+        if (r.ok) return;
+      } catch {
+        /* not up yet */
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    throw new WebreadError(
+      'chrome_unreachable',
+      `Chrome did not expose DevTools on 127.0.0.1:${port} within 10s`,
+      'run scripts/launch-chrome.sh manually to diagnose'
+    );
+  }
+
+  /** Launch the dedicated sandbox Chrome (if needed), open a tab at `url`, and return its index. */
+  async open(url: string): Promise<{ index: number; title: string; url: string; launched: boolean }> {
+    await assertSafeTarget(url);
+    let launched = false;
+    try {
+      await this.ensureConnected();
+    } catch (e) {
+      if (!(e instanceof WebreadError) || e.code !== 'chrome_unreachable') throw e;
+      await this.launchChrome();
+      launched = true;
+      await this.ensureConnected();
+    }
+    const ctx: BrowserContext = this.browser!.contexts()[0] ?? (await this.browser!.newContext());
+    const page = await ctx.newPage();
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30_000 }).catch(() => {});
+    const idx = this.pages().indexOf(page);
+    const info = { index: idx >= 0 ? idx : 0, title: await page.title().catch(() => ''), url: page.url(), launched };
+    this.armIdle();
+    return info;
   }
 
   // ------------------------------------------------------------------ tabs

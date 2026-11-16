@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Limiter, backoffMs, realClock } from '../src/limiter.js';
+import { loadConfig } from '../src/config.js';
 import { WebreadError } from '../src/util.js';
 
 describe('Limiter (fake timers)', () => {
@@ -165,6 +166,49 @@ describe('Limiter (fake timers)', () => {
     const snap = lim.snapshot();
     expect(snap.domains['a.com'].breaker.state).toBe('open');
     expect(snap.budget).toEqual({ used: 0, limit: 60 });
+  });
+
+  it('adds jitter to paced token waits, drawn per domain', async () => {
+    const drawn: string[] = [];
+    const lim = new Limiter(realClock, 60, () => ({ rps: 1, concurrency: 1 }), (d) => {
+      drawn.push(d);
+      return 250;
+    });
+    const rel1 = await lim.acquire('a.com');
+    rel1();
+    const t1 = Date.now();
+    const p = lim.acquire('a.com').then((rel) => {
+      rel();
+      return Date.now() - t1;
+    });
+    await vi.advanceTimersByTimeAsync(1400);
+    const waited = await p;
+    expect(waited).toBeGreaterThanOrEqual(1240); // 1000ms token wait + 250ms jitter
+    expect(drawn).toEqual(['a.com']);
+  });
+
+  it('has no jitter by default: the library stays deterministic', async () => {
+    const lim = new Limiter(realClock);
+    const rel1 = await lim.acquire('a.com');
+    rel1();
+    const t1 = Date.now();
+    const p = lim.acquire('a.com').then((rel) => {
+      rel();
+      return Date.now() - t1;
+    });
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(await p).toBeLessThan(1010);
+  });
+});
+
+describe('WEBREAD_JITTER_MS', () => {
+  const env = (v: string | undefined) => ({ WEBREAD_JITTER_MS: v } as unknown as NodeJS.ProcessEnv);
+  it('defaults to 400, accepts 0 to disable, clamps negatives to 0', () => {
+    expect(loadConfig({} as NodeJS.ProcessEnv).jitterMs).toBe(400);
+    expect(loadConfig(env('0')).jitterMs).toBe(0);
+    expect(loadConfig(env('250')).jitterMs).toBe(250);
+    expect(loadConfig(env('nonsense')).jitterMs).toBe(400);
+    expect(loadConfig(env('-5')).jitterMs).toBe(0);
   });
 });
 
