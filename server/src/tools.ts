@@ -7,6 +7,7 @@ import { hostOf } from './canonical.js';
 import { isHumanPaced, type Config } from './config.js';
 import { extractArticle, isJsShell } from './extract.js';
 import { httpGet, type HttpDeps } from './http.js';
+import { HeadlessPool, buildT2 } from './headless.js';
 import { Limiter } from './limiter.js';
 import { classifySoftBlock, wrapUntrusted } from './security.js';
 import { chunkText, errorBody, WebreadError } from './util.js';
@@ -30,19 +31,23 @@ export interface Deps {
   http: HttpDeps;
   providers: Record<string, SearchProvider>;
   yt?: YtAdapter;
+  /** Tier-2 headless pool, present when a Chrome binary is available. */
+  t2?: HeadlessPool;
 }
 
 export function buildDeps(cfg: Config): Deps {
   const limiter = new Limiter(undefined, cfg.budget, (domain) => cfg.domainPolicies[domain] ?? { rps: 1, concurrency: 1 });
   const cache = new Cache(cfg.dbPath);
+  const http: HttpDeps = { limiter, cache, userAgent: cfg.userAgent };
   return {
     cfg,
     limiter,
     cache,
     tabs: new TabReader(cfg),
-    http: { limiter, cache, userAgent: cfg.userAgent },
+    http,
     providers: buildProviders(),
-    yt: buildYt(cfg)
+    yt: buildYt(cfg),
+    t2: buildT2(cfg, limiter, http.lookup)
   };
 }
 
@@ -119,6 +124,14 @@ export async function readUrlBody(deps: Deps, url: string): Promise<string> {
 
   const ex = extractArticle(r.body, r.url);
   if (isJsShell(r.body, ex.text)) {
+    // Tier-2: the page renders with JS, so read it in our own headless
+    // Chrome (fresh context, resources blocked, non-GET aborted). Unavailable
+    // pool keeps the typed error that points at the user's tabs.
+    if (deps.t2) {
+      const t2 = await deps.t2.read(r.url);
+      const head = t2.title ? `# ${t2.title}\n\n` : '';
+      return head + t2.text;
+    }
     throw new WebreadError(
       'js_shell_required',
       `${r.url} renders its content with JavaScript`,
@@ -417,6 +430,7 @@ export function registerTools(server: McpServer, deps: Deps): Record<string, Too
             reddit_oauth: !!(deps.cfg.redditClientId && deps.cfg.redditClientSecret),
             youtube_api: !!deps.cfg.ytApiKey,
             yt_dlp: deps.yt !== undefined,
+            headless_pool: !!deps.t2,
             providers: Object.keys(deps.providers)
           }
         },

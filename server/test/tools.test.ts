@@ -6,6 +6,7 @@ import { Limiter, realClock } from '../src/limiter.js';
 import { TabReader } from '../src/browser.js';
 import { loadConfig, type Config } from '../src/config.js';
 import { registerTools, buildDeps, type Deps, type ToolHandler } from '../src/tools.js';
+import { buildT2 } from '../src/headless.js';
 import { startTestServer, text, type TestServer } from './helpers.js';
 
 const article = readFileSync(new URL('./fixtures/article.html', import.meta.url), 'utf8');
@@ -25,12 +26,14 @@ async function start(handler: Parameters<typeof startTestServer>[0]): Promise<Te
 function makeDeps(cfg: Config): Deps {
   const deps = buildDeps(cfg);
   // Test hooks: resolve every host to a public IP, allow loopback servers.
-  deps.http.lookup = async () => [{ address: '1.2.3.4', family: 4 }];
+  const lookup: Deps['http']['lookup'] = async () => [{ address: '1.2.3.4', family: 4 }];
+  deps.http.lookup = lookup;
   deps.http.allowPrivate = true;
   deps.limiter = new Limiter(realClock, cfg.budget, () => ({ rps: 100, concurrency: 4 }));
   deps.http.limiter = deps.limiter;
   deps.cache = new Cache(':memory:');
   deps.http.cache = deps.cache;
+  deps.t2 = buildT2(cfg, deps.limiter, lookup, true);
   return deps;
 }
 

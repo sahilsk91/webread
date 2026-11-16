@@ -181,7 +181,7 @@ function pickRoot(mode, cssSel) {
 }`;
 
 /** Read visible text of the chosen root, one line per block boundary. */
-const READ_SCRIPT = makeScript<(args: string[]) => { title: string; text: string; error?: string }>(String.raw`
+export const READ_SCRIPT = makeScript<(args: string[]) => { title: string; text: string; error?: string }>(String.raw`
 (args) => {
   ${DOM_PRELUDE}
   const [mode, cssSel] = args || ['auto', ''];
