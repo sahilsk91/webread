@@ -27,15 +27,8 @@ export function canonicalize(rawUrl: string): string {
 
 export function hostOf(url: string): string {
   try {
-    return new URL(url).hostname.toLowerCase();
+    return new URL(url).host.toLowerCase(); // includes :port for non-default ports
   } catch {
     return '';
   }
-}
-
-/** Rate-limit bucket key: last two labels of the host (no PSL, documented). */
-export function domainOf(url: string): string {
-  const host = hostOf(url);
-  const parts = host.split('.');
-  return parts.length <= 2 ? host : parts.slice(-2).join('.');
 }

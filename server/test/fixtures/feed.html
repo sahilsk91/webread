@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head><title>Virtualized Feed</title></head>
+<body style="margin:0">
+  <div id="list" style="position:relative;height:600px;overflow:auto;border:1px solid #ccc"></div>
+  <script>
+    const N = 30, ITEM = 100;
+    const list = document.getElementById('list');
+    const spacer = document.createElement('div');
+    spacer.style.height = N * ITEM + 'px';
+    list.appendChild(spacer);
+    function render() {
+      list.querySelectorAll('.item').forEach((e) => e.remove());
+      const first = Math.max(0, Math.floor(list.scrollTop / ITEM) - 1);
+      const last = Math.min(N - 1, first + 10);
+      for (let i = first; i <= last; i++) {
+        const d = document.createElement('div');
+        d.className = 'item';
+        d.style.position = 'absolute';
+        d.style.top = i * ITEM + 'px';
+        d.style.height = ITEM + 'px';
+        d.style.fontSize = '20px';
+        d.textContent = 'FEED-ITEM-' + i;
+        list.appendChild(d);
+      }
+    }
+    render();
+    list.addEventListener('scroll', render);
+  </script>
+</body>
+</html>

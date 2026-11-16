@@ -1,0 +1,21 @@
+<!doctype html>
+<html>
+<head><title>Reading List Test Article</title></head>
+<body>
+  <nav><a href="/">NAVIGATION-SITE-LINKS</a></nav>
+  <div class="cookie-consent-banner">COOKIE-BANNER-BLORP</div>
+  <main>
+    <article>
+      <h1>How Token Buckets Pace Traffic</h1>
+      <p>A token bucket refills at a steady rate and every request spends one token. When the bucket is empty, the caller waits instead of hammering the server. This is the politest possible queue.</p>
+      <p>Combined with a concurrency cap of one, a domain can never receive parallel bursts from us, which is what rate limiters actually notice.</p>
+      <h2>Why full jitter matters</h2>
+      <p>Exponential backoff without jitter makes synchronized clients form a convoy that retries together forever. Full jitter spreads retries uniformly over the exponential window.</p>
+      <pre><code>delay = random() * min(cap, base * 2^attempt)</code></pre>
+      <p>Read the retry header first: if the server says wait thirty seconds, waiting thirty seconds beats any clever formula we can invent.</p>
+    </article>
+  </main>
+  <aside>SIDEBAR-RELATED-NOISE</aside>
+  <footer>FOOTER-BOILERPLATE</footer>
+</body>
+</html>

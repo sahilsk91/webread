@@ -1,0 +1,12 @@
+<!doctype html>
+<html>
+<head><title>Post Abort Fixture</title></head>
+<body>
+  <p>POST-ABORT-PAGE-TEXT</p>
+  <script>
+    setTimeout(() => {
+      fetch('/api/post', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"x":1}' }).catch(() => {});
+    }, 300);
+  </script>
+</body>
+</html>

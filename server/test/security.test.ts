@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { assertSafeTarget, classifySoftBlock, isPrivateIp, wrapUntrusted } from '../src/security.js';
-import { canonicalize, domainOf } from '../src/canonical.js';
+import { canonicalize, hostOf } from '../src/canonical.js';
 import { WebreadError } from '../src/util.js';
 
 describe('isPrivateIp', () => {
@@ -100,10 +100,11 @@ describe('canonicalize', () => {
   });
 });
 
-describe('domainOf', () => {
-  it('buckets by last two labels', () => {
-    expect(domainOf('https://a.b.example.co.uk/x')).toBe('co.uk');
-    expect(domainOf('https://news.example.com/x')).toBe('example.com');
+describe('hostOf', () => {
+  it('keeps non-default ports so buckets match robots.txt scope', () => {
+    expect(hostOf('https://a.b.example.co.uk/x')).toBe('a.b.example.co.uk');
+    expect(hostOf('http://127.0.0.1:8080/x')).toBe('127.0.0.1:8080');
+    expect(hostOf('https://example.com/x')).toBe('example.com');
   });
 });
 

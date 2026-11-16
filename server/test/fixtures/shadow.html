@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+<head><title>Shadow Fixture</title></head>
+<body>
+  <p>LIGHT-TEXT-VISIBLE</p>
+  <x-widget></x-widget>
+  <script>
+    customElements.define('x-widget', class extends HTMLElement {
+      connectedCallback() {
+        this.attachShadow({ mode: 'open' }).innerHTML = '<p>SHADOW-SECRET-42</p>';
+      }
+    });
+  </script>
+</body>
+</html>
