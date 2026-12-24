@@ -70,6 +70,21 @@ interface Session {
 const SETTLE_QUIET_MS = 500;
 const SETTLE_MAX_MS = 8000;
 const BLOCK_MIN_CHARS = 20;
+/** Human scroll pauses are irregular; a fixed 500ms metronome is a bot tell. */
+const HUMAN_SETTLE_MIN_MS = 320;
+const HUMAN_SETTLE_MAX_MS = 1050;
+const HUMAN_OP_GAP_MIN_MS = 900;
+const HUMAN_OP_GAP_MAX_MS = 2400;
+/** A quiet DOM can still be an empty SPA shell, so give hydration a window. */
+const CONTENT_WAIT_MS = 4000;
+
+function rand(min: number, max: number): number {
+  return min + Math.random() * (max - min);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
+}
 
 /**
  * Fixed, audited in-page scripts. They are plain sources on purpose: no eval of
@@ -228,13 +243,24 @@ export const BLOCKS_SCRIPT = makeScript<(args: unknown[]) => string[]>(String.ra
   return out;
 }`);
 
-/** One scroll step: page window if it scrolls, else the largest scrollable element. */
-export const SCROLL_SCRIPT = makeScript<() => string>(String.raw`
+export interface ScrollTarget {
+  kind: 'window' | 'element' | 'end';
+  /** Viewport point to place the pointer before wheeling. */
+  x: number;
+  y: number;
+  /** Height of the scrolling viewport, used to size the wheel delta. */
+  h: number;
+}
+
+/** Locate the scrolling surface and a point inside it; the wheel is sent from Node. */
+export const SCROLL_TARGET_SCRIPT = makeScript<() => ScrollTarget>(String.raw`
 () => {
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const vw = window.innerWidth || 1280;
+  const vh = window.innerHeight || 900;
   const doc = document.scrollingElement || document.documentElement;
   if (doc && doc.scrollHeight - doc.clientHeight > 4 && doc.scrollTop < doc.scrollHeight - doc.clientHeight - 4) {
-    window.scrollBy(0, Math.max(400, doc.clientHeight * 0.9));
-    return 'window';
+    return { kind: 'window', x: Math.round(vw / 2), y: Math.round(vh / 2), h: doc.clientHeight };
   }
   let best = null;
   let bestDelta = 0;
@@ -246,10 +272,15 @@ export const SCROLL_SCRIPT = makeScript<() => string>(String.raw`
     }
   }
   if (best && best.scrollTop < bestDelta - 4) {
-    best.scrollBy(0, Math.max(300, best.clientHeight * 0.9));
-    return 'element';
+    const r = best.getBoundingClientRect();
+    return {
+      kind: 'element',
+      x: Math.round(clamp(r.left + r.width / 2, 8, vw - 8)),
+      y: Math.round(clamp(r.top + r.height / 2, 8, vh - 8)),
+      h: best.clientHeight
+    };
   }
-  return 'end';
+  return { kind: 'end', x: 0, y: 0, h: 0 };
 }`);
 
 /**
@@ -264,6 +295,7 @@ export const SCROLL_SCRIPT = makeScript<() => string>(String.raw`
 export class TabReader {
   private browser: Browser | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastHumanOp = new Map<string, number>();
 
   constructor(
     private cfg: Config,
@@ -447,6 +479,56 @@ export class TabReader {
     return this.pages()[hit.index];
   }
 
+  // ------------------------------------------------------------------ human input
+
+  /** Real wheel input at a jittered point, so the page sees trusted scroll events. */
+  private async humanScroll(page: Page, t: ScrollTarget): Promise<void> {
+    await page.mouse.move(t.x + rand(-36, 36), t.y + rand(-30, 30), {
+      steps: Math.round(rand(6, 16))
+    });
+    const distance = Math.round(t.h * rand(0.55, 0.95));
+    await page.mouse.wheel(0, distance);
+    // Sometimes re-read a little, the way a person scrolls back up.
+    if (Math.random() < 0.12) {
+      await sleep(rand(220, 600));
+      await page.mouse.wheel(0, -Math.round(distance * rand(0.08, 0.22)));
+    }
+  }
+
+  /**
+   * A quiet DOM can still be an empty SPA shell that booted after it settled.
+   * Retry only while the document is incomplete, so empty pages still return fast.
+   */
+  private async readContent(
+    page: Page,
+    mode: string,
+    cssSel: string
+  ): Promise<{ title: string; text: string; error?: string }> {
+    const deadline = Date.now() + CONTENT_WAIT_MS;
+    for (;;) {
+      const r = await page.evaluate(READ_SCRIPT, [mode, cssSel]);
+      if (r.error || r.text.trim().length >= 20) return r;
+      const rs = await page.evaluate(() => document.readyState).catch(() => 'complete');
+      if (rs === 'complete' || Date.now() >= deadline) return r;
+      await sleep(rand(200, 420));
+    }
+  }
+
+  /** Space out separate tab ops on logged-in sites; internal scroll steps pace themselves. */
+  private async paceHuman(url: string): Promise<void> {
+    let host: string;
+    try {
+      host = new URL(url).hostname;
+    } catch {
+      return;
+    }
+    if (!isHumanPaced(host, this.cfg.humanPaced)) return;
+    const last = this.lastHumanOp.get(host) ?? 0;
+    const wait = last + rand(HUMAN_OP_GAP_MIN_MS, HUMAN_OP_GAP_MAX_MS) - Date.now();
+    if (wait > 0) await sleep(wait);
+    this.lastHumanOp.set(host, Date.now());
+  }
+
   // ------------------------------------------------------------------ hardening
 
   /**
@@ -560,6 +642,7 @@ export class TabReader {
     // Background tabs get their rendering updates (and thus scroll events)
     // throttled by Chrome; activate the tab so reads see current DOM.
     await page.bringToFront().catch(() => {});
+    await this.paceHuman(page.url());
     const icpt = await this.harden(page);
     return {
       page,
@@ -595,7 +678,7 @@ export class TabReader {
     }
     return this.run(target, async (s) => {
       await s.page.evaluate(SETTLE_SCRIPT, [SETTLE_QUIET_MS, SETTLE_MAX_MS]);
-      const r = await s.page.evaluate(READ_SCRIPT, [mode, opts.cssSel ?? '']);
+      const r = await this.readContent(s.page, mode, opts.cssSel ?? '');
       if (r.error) {
         throw new WebreadError('css_selector_no_match', r.error, 'check the selector; run snap to inspect the page structure');
       }
@@ -607,7 +690,7 @@ export class TabReader {
     return this.run(target, async (s) => {
       await s.page.evaluate(SETTLE_SCRIPT, [SETTLE_QUIET_MS, SETTLE_MAX_MS]);
       const [r, blocks] = await Promise.all([
-        s.page.evaluate(READ_SCRIPT, ['text', '']),
+        this.readContent(s.page, 'text', ''),
         s.page.evaluate(BLOCKS_SCRIPT, [true, BLOCK_MIN_CHARS])
       ]);
       return { url: s.page.url(), title: r.title, text: r.text, blocks, blockedRequests: s.blocked() };
@@ -620,7 +703,7 @@ export class TabReader {
     return this.run(target, async (s) => {
       await s.page.evaluate(SETTLE_SCRIPT, [SETTLE_QUIET_MS, SETTLE_MAX_MS]);
       const [r, blocks] = await Promise.all([
-        s.page.evaluate(READ_SCRIPT, ['text', '']),
+        this.readContent(s.page, 'text', ''),
         s.page.evaluate(BLOCKS_SCRIPT, [true, BLOCK_MIN_CHARS])
       ]);
       const q = query.toLowerCase();
@@ -673,9 +756,13 @@ export class TabReader {
           noNew = 0;
         }
         if (steps >= maxSteps) break;
-        const how = await s.page.evaluate(SCROLL_SCRIPT, []);
-        if (how === 'end') break;
-        await s.page.evaluate(SETTLE_SCRIPT, [quietMs, maxMs]);
+        const target = await s.page.evaluate(SCROLL_TARGET_SCRIPT, []);
+        if (target.kind === 'end') break;
+        await this.humanScroll(s.page, target);
+        await s.page.evaluate(SETTLE_SCRIPT, [
+          opts.quietMs ?? Math.round(rand(HUMAN_SETTLE_MIN_MS, HUMAN_SETTLE_MAX_MS)),
+          maxMs
+        ]);
       }
       return {
         url: s.page.url(),

@@ -21,6 +21,16 @@ function handler() {
     if (p === '/feed.html') return text(res, fixture('feed.html'));
     if (p === '/shadow.html') return text(res, fixture('shadow.html'));
     if (p === '/postabort.html') return text(res, fixture('postabort.html'));
+    if (p === '/late.html') return text(res, fixture('late.html'));
+    if (p === '/slow.js') {
+      return setTimeout(() => {
+        text(
+          res,
+          "document.getElementById('app').textContent = 'HYDRATED-LATE-CONTENT that arrived after the DOM first went quiet.';",
+          { 'content-type': 'application/javascript' }
+        );
+      }, 1200);
+    }
     return text(res, 'not found', {}, 404);
   };
 }
@@ -96,7 +106,7 @@ describe.skipIf(!CHROME)('TabReader (needs a disposable headless Chrome)', () =>
     await reader.close();
     await testBrowser.close().catch(() => {});
     chrome.proc.kill('SIGKILL');
-    rmSync(chrome.dir, { recursive: true, force: true });
+    rmSync(chrome.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     await srv.close();
   });
 
@@ -151,6 +161,13 @@ describe.skipIf(!CHROME)('TabReader (needs a disposable headless Chrome)', () =>
     const none = await reader.find({ tab: 'shadow.html' }, 'zzz-not-on-page');
     expect(none.hits).toEqual([]);
   });
+
+  it('read waits out a pre-hydration shell instead of returning empty text', async () => {
+    const p = await testBrowser.contexts()[0].newPage();
+    await p.goto(srv.url('/late.html'), { waitUntil: 'commit' });
+    const r = await reader.read({ tab: 'late.html' });
+    expect(r.text).toContain('HYDRATED-LATE-CONTENT');
+  }, 20_000);
 
   it('scrollread collects all 30 virtualized feed items exactly once', async () => {
     const r = await reader.scrollread({ tab: 'feed.html' }, { steps: 30 });
