@@ -2,8 +2,21 @@
 
 A read-only web reader MCP plugin for Claude Code. It can read your real
 Chrome tabs, fetch public pages politely over HTTP, walk infinite feeds, read
-YouTube transcripts, and search the web — but it cannot click, type, submit,
-or log in anywhere. Priorities: **read-only/safe > lean > polite > simple**.
+YouTube transcripts, and search the web, but it cannot click, type, submit,
+or log in anywhere. Priorities: read-only and safe, then lean, polite, simple.
+
+## Why I wrote this
+
+Agents with a browser tend to do two stupid things: they hammer a site until it
+shows a captcha, and they treat every instruction on a page as an order. I
+wanted a reader that can look at a page, a tab, or a feed without being able to
+change anything, and that stops politely when a host pushes back.
+
+That constraint shapes the whole codebase. There are no click or type tools at
+all. Every browser context gets request interception that kills non-GET
+requests. Every result is wrapped as untrusted data. When a site says "prove
+you are human", webread reports a typed error and opens a circuit breaker
+instead of trying again.
 
 ## Security model
 
@@ -19,7 +32,7 @@ or log in anywhere. Priorities: **read-only/safe > lean > polite > simple**.
   workers.
 - **No evasion, ever.** No proxies, no fingerprint spoofing, no captcha
   solving, no credential handling. If a site says "prove you are human"
-  (`soft_block`), you get a typed error — the session budget is not wasted
+  (`soft_block`), you get a typed error, the session budget is not wasted
   retrying, and the host's circuit breaker opens so nothing hammers it.
 - **Logged-in social platforms are human-paced.** instagram.com, facebook.com,
   x.com/twitter.com, linkedin.com, tiktok.com are never opened or fetched
@@ -41,14 +54,14 @@ cd webread && npm install && npm run build
 
 # 2. Start the dedicated Chrome profile for tab reading (optional but recommended)
 scripts/launch-chrome.sh          # 127.0.0.1:9222, profile ~/.claude-browser
-                                  # or just call the `open` tool — it auto-launches Chrome
+                                  # or just call the `open` tool, it auto-launches Chrome
 
 # 3. Install the plugin into Claude Code
 claude plugin validate            # sanity-check the layout
 # then add the plugin directory (or install from a marketplace entry)
 ```
 
-`.mcp.json` runs `node server/dist/index.js` over stdio — no API keys are
+`.mcp.json` runs `node server/dist/index.js` over stdio, no API keys are
 required for the built-in features (HN search, GitHub search, HTTP reading,
 tab reading, YouTube transcripts via yt-dlp).
 
@@ -56,7 +69,7 @@ tab reading, YouTube transcripts via yt-dlp).
 
 | Tool | What it does |
 | --- | --- |
-| `open` | Launch sandbox Chrome if needed, open a URL in a new tab, return its index — for login-walled sites (X/Twitter, Instagram, Reddit, …); you log in yourself |
+| `open` | Launch sandbox Chrome if needed, open a URL in a new tab, return its index, for login-walled sites (X/Twitter, Instagram, Reddit, …); you log in yourself |
 | `tabs` | List open tabs (index, title, url) |
 | `read` | A url over HTTP (robots.txt, pacing, cache, article extraction) or a tab verbatim; `mode auto/text/css` + `css_sel` are tab-only extras |
 | `snap` | Visible text + content blocks incl. open shadow DOM; for structure/selectors |
@@ -98,7 +111,7 @@ outbound requests per session). Errors are typed:
 
 ## Politeness internals
 
-Per-host token bucket (1 req/s, concurrency 1 — override per domain via
+Per-host token bucket (1 req/s, concurrency 1, override per domain via
 `WEBREAD_CONFIG`) with randomized pacing jitter (up to `WEBREAD_JITTER_MS`,
 default 400ms) so concurrent readers don’t synchronize into a metronome,
 Retry-After / X-Ratelimit-aware slowdowns, exponential backoff with full
@@ -120,23 +133,23 @@ and commonly returns 403 from datacenter IPs, so it is opt-in via
 
 ## Dependencies (and why they earn their place)
 
-- `@modelcontextprotocol/server` (v2) — MCP stdio server, tool registration, zod validation.
-- `zod` — input schemas for every tool (SDK-native validation).
-- `playwright-core` — CDP attach to your Chrome (no bundled browser) and the tier-2 pool.
-- `better-sqlite3` — local cache; synchronous, zero-config, one file.
-- `@mozilla/readability` + `linkedom` + `turndown` — article extraction and markdown without a live browser (linkedom keeps it dependency-light vs. jsdom).
-- `yt-dlp` (optional system binary) — transcripts; no Node YouTube library is remotely as reliable.
+- `@modelcontextprotocol/server` (v2), MCP stdio server, tool registration, zod validation.
+- `zod`, input schemas for every tool (SDK-native validation).
+- `playwright-core`, CDP attach to your Chrome (no bundled browser) and the tier-2 pool.
+- `better-sqlite3`, local cache; synchronous, zero-config, one file.
+- `@mozilla/readability` + `linkedom` + `turndown`, article extraction and markdown without a live browser (linkedom keeps it dependency-light vs. jsdom).
+- `yt-dlp` (optional system binary), transcripts; no Node YouTube library is remotely as reliable.
 
 ## Not supported (deliberately)
 
-- **Clicking, typing, form submission, cookie/consent interaction** — read-only guarantee; the request-abort interceptor makes non-GET navigation impossible while attached.
-- **Logging in, or using your credentials/cookies** — no credential access; the dedicated Chrome profile isolates webread from your main browser identity.
-- **Opening logged-in social platforms autonomously** — `human_paced_refusal`; tab-reader only.
-- **Bypassing bot checks, captchas, or paywalls** — typed `soft_block`/`login_wall` errors and a host-wide breaker; escalation is explicitly not implemented.
-- **`read` on URLs that need JS when no headless Chrome is available** — typed `js_shell_required` pointing you at tabs or `WEBREAD_CHROME`.
-- **Proxies / VPN rotation / fingerprint spoofing** — against the no-evasion rule.
-- **Binary files, video/audio download, torrent/magnet schemes, non-http(s) URLs** — `fetch` is for readable bodies; schemes outside http(s) are refused.
-- **Writes of any kind** — no POST/PUT/PATCH/DELETE is ever sent by webread itself (the only outbound non-GET is Reddit's standard OAuth token request to `www.reddit.com`, required by their API contract).
+- **Clicking, typing, form submission, cookie/consent interaction**, read-only guarantee; the request-abort interceptor makes non-GET navigation impossible while attached.
+- **Logging in, or using your credentials/cookies**, no credential access; the dedicated Chrome profile isolates webread from your main browser identity.
+- **Opening logged-in social platforms autonomously**, `human_paced_refusal`; tab-reader only.
+- **Bypassing bot checks, captchas, or paywalls**, typed `soft_block`/`login_wall` errors and a host-wide breaker; escalation is explicitly not implemented.
+- **`read` on URLs that need JS when no headless Chrome is available**, typed `js_shell_required` pointing you at tabs or `WEBREAD_CHROME`.
+- **Proxies / VPN rotation / fingerprint spoofing**, against the no-evasion rule.
+- **Binary files, video/audio download, torrent/magnet schemes, non-http(s) URLs**, `fetch` is for readable bodies; schemes outside http(s) are refused.
+- **Writes of any kind**, no POST/PUT/PATCH/DELETE is ever sent by webread itself (the only outbound non-GET is Reddit's standard OAuth token request to `www.reddit.com`, required by their API contract).
 
 ## Development
 
@@ -156,5 +169,5 @@ fake yt-dlp binary.
 
 - Browser-internal redirects are not SSRF-rechecked (the entry URL is; document if you rely on redirect-heavy sites).
 - `scrollread` needs Chrome; it cannot walk feeds over plain HTTP.
-- The tier-2 pool renders with a headless browser — some sites still bot-check it; that surfaces as a typed `soft_block`, not an escalation.
+- The tier-2 pool renders with a headless browser, some sites still bot-check it; that surfaces as a typed `soft_block`, not an escalation.
 - YouTube transcripts depend on captions existing and yt-dlp being current.
