@@ -106,7 +106,10 @@ describe.skipIf(!CHROME)('TabReader (needs a disposable headless Chrome)', () =>
     await reader.close();
     await testBrowser.close().catch(() => {});
     chrome.proc.kill('SIGKILL');
-    rmSync(chrome.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    if (chrome.proc.exitCode === null) {
+      await new Promise<void>((resolve) => chrome.proc.once('exit', () => resolve()));
+    }
+    rmSync(chrome.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     await srv.close();
   });
 
