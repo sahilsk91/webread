@@ -155,7 +155,7 @@ and commonly returns 403 from datacenter IPs, so it is opt-in via
 
 ```bash
 npm run build   # tsc -> server/dist
-npm test        # vitest: 137 tests (unit + fixture servers + disposable headless Chrome)
+npm test        # vitest: 142 tests (unit + fixture servers + disposable headless Chrome)
 ```
 
 Test suite highlights: SSRF matrix, canonicalization, limiter/breaker/jitter
