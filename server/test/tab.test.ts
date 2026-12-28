@@ -109,7 +109,11 @@ describe.skipIf(!CHROME)('TabReader (needs a disposable headless Chrome)', () =>
     if (chrome.proc.exitCode === null) {
       await new Promise<void>((resolve) => chrome.proc.once('exit', () => resolve()));
     }
-    rmSync(chrome.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    try {
+      rmSync(chrome.dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
+      // Chrome can hold files briefly after exit on CI runners; temp cleanup is best-effort.
+    }
     await srv.close();
   });
 
